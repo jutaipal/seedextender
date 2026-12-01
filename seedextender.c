@@ -1,3 +1,34 @@
+/*
+ * seedextender - extends short local-max seeds (from localmax-motif) to longer kmers
+ * by counting extended kmers in background and signal sequences.
+ *
+ * Version 1.1, 2026-12-01 (column bug fix in read_local_max_table; v1.0 = original upload)
+ *
+ * COMPILE:
+ *   gcc -O3 -o seedextender seedextender.c -lm
+ *
+ * USAGE:
+ *   ./seedextender background_seq signal_seq local_max_table [max_extension] [min_count_for_print] [length_diff_cutoff] [robust]
+ *     max_extension        bases to add to seed (default 2, max MAX_ADDED_LEN = 12)
+ *     min_count_for_print  min signal count to print an extended kmer (default 100)
+ *     length_diff_cutoff   extended kmer must exceed seed signal * cutoff^added_length (default 0.35)
+ *     robust               "r" or "robust" to require robust Localmax (default off)
+ *
+ * STANDALONE EXAMPLE (using autoseed test files):
+ *   ./localmax-motif 80bpshuffled.seq STARRseq_promoter_80bp.seq 5 8 100 0.35 \
+ *       | grep Localmax | sort -n -r -k5 | head -n 100 > seeds.txt
+ *   ./seedextender 80bpshuffled.seq STARRseq_promoter_80bp.seq seeds.txt 4 100 0.35 | grep Localmax
+ *
+ * local_max_table row format: kmer  gap  position  background_count  signal_count  ...
+ *   (counts are read from columns 3 and 4, 0-based; see BUG FIX 2026-12-01 note below)
+ */
+
+// Input row format (localmax-motif raw output and autoseed short_seeds_filtered.tmp):
+//   col 0: kmer   col 1: gap   col 2: position   col 3: background count   col 4: signal count
+// BUG FIX 2026-12-01: counts were read from cols 2 and 3 (position and background),
+// so seeds' signal_count held the background count and extensions were compared to it.
+// Now read from cols 3 and 4. Thanks Claude, Opus 5.5 Medium for the fix
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1588,9 +1619,9 @@ LocalMaxTable* read_local_max_table(const char *filename) {
         int col = 1;  // Start from column 1 since we already processed column 0
         
         while ((token = strtok(NULL, " \t\n\r"))) {
-            if (col == 2) {
+            if (col == 3) {
                 table->entries[table->num_entries].background_count = atoi(token);
-            } else if (col == 3) {
+            } else if (col == 4) {
                 table->entries[table->num_entries].signal_count = atoi(token);
             }
             col++;
