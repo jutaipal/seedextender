@@ -1990,11 +1990,16 @@ int main(int argc, char *argv[]) {
         return 1;
     }
     
-    for (int i = 1; i < argc; i++) {          /* ADDED: shard options, anywhere on the command line */
-        if (strcmp(argv[i], "-noshard") == 0) { shard_mode = 0; argv[i] = argv[argc - 1]; argc--; i--; }
-        else if (strcmp(argv[i], "-nomt") == 0) { shard_mt = 0; argv[i] = argv[argc - 1]; argc--; i--; }
-        else if (strncmp(argv[i], "-z=", 3) == 0) { shard_z = atof(argv[i] + 3); argv[i] = argv[argc - 1]; argc--; i--; }
-        else if (strncmp(argv[i], "-lambda=", 8) == 0) { shard_lambda = atof(argv[i] + 8); argv[i] = argv[argc - 1]; argc--; i--; }
+    {   /* ADDED: shard options, anywhere on the command line; the rest keeps its order */
+        int w = 1;
+        for (int i = 1; i < argc; i++) {
+            if (strcmp(argv[i], "-noshard") == 0) shard_mode = 0;
+            else if (strcmp(argv[i], "-nomt") == 0) shard_mt = 0;
+            else if (strncmp(argv[i], "-z=", 3) == 0) shard_z = atof(argv[i] + 3);
+            else if (strncmp(argv[i], "-lambda=", 8) == 0) shard_lambda = atof(argv[i] + 8);
+            else argv[w++] = argv[i];
+        }
+        argc = w;
     }
 
     const char *background_file = argv[1];
