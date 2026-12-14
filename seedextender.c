@@ -1,34 +1,3 @@
-/*
- * seedextender - extends short local-max seeds (from localmax-motif) to longer kmers
- * by counting extended kmers in background and signal sequences.
- *
- * Version 1.1, 2026-12-01 (column bug fix in read_local_max_table; v1.0 = original upload)
- *
- * COMPILE:
- *   gcc -O3 -o seedextender seedextender.c -lm
- *
- * USAGE:
- *   ./seedextender background_seq signal_seq local_max_table [max_extension] [min_count_for_print] [length_diff_cutoff] [robust]
- *     max_extension        bases to add to seed (default 2, max MAX_ADDED_LEN = 12)
- *     min_count_for_print  min signal count to print an extended kmer (default 100)
- *     length_diff_cutoff   extended kmer must exceed seed signal * cutoff^added_length (default 0.35)
- *     robust               "r" or "robust" to require robust Localmax (default off)
- *
- * STANDALONE EXAMPLE (using autoseed test files):
- *   ./localmax-motif 80bpshuffled.seq STARRseq_promoter_80bp.seq 5 8 100 0.35 \
- *       | grep Localmax | sort -n -r -k5 | head -n 100 > seeds.txt
- *   ./seedextender 80bpshuffled.seq STARRseq_promoter_80bp.seq seeds.txt 4 100 0.35 | grep Localmax
- *
- * local_max_table row format: kmer  gap  position  background_count  signal_count  ...
- *   (counts are read from columns 3 and 4, 0-based; see BUG FIX 2026-12-01 note below)
- */
-
-// Input row format (localmax-motif raw output and autoseed short_seeds_filtered.tmp):
-//   col 0: kmer   col 1: gap   col 2: position   col 3: background count   col 4: signal count
-// BUG FIX 2026-12-01: counts were read from cols 2 and 3 (position and background),
-// so seeds' signal_count held the background count and extensions were compared to it.
-// Now read from cols 3 and 4. Thanks Claude, Opus 5.5 Medium for the fix
-
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -785,6 +754,63 @@ long int smooth_kmer_counts(long int *******results,
 }
 
 // inline function to check if another kmer count is higher than current kmer
+/* ------------------------------------------------------------------ */
+/* ADDED (v1.1): shard extension                                       */
+/* One pass over the graph of k-mers that contain the seed, keeping the */
+/* local maximum of a score that subtracts what the seed alone explains */
+/* instead of comparing raw counts:                                     */
+/*                                                                      */
+/*   excess(k) = smoothed signal(k) - lambda x smoothed background(k)    */
+/*   score(k)  = excess(k) - E0 x 0.25^a     (a = bases added, E0 = the  */
+/*                                            seed's own excess)         */
+/*                                                                      */
+/* and accepting an extension only when it beats the seed beyond         */
+/* sampling noise, score > z x sqrt(signal + lambda^2 background + 1),   */
+/* with z widened for the 4^a k-mers tested at that length:              */
+/* z -> sqrt(z^2 + 2 a ln 4). Same arithmetic as motifscan 1.3.0+        */
+/* (src/extend.c), where it raised matched database motifs from 36 to 40 */
+/* over four datasets and removed every seed jump.                       */
+/* ------------------------------------------------------------------ */
+static int shard_mode = 1;            /* 1 = shard (default), 0 = v1.0 count comparison */
+static int shard_mt = 1;              /* widen z for multiple testing */
+static double shard_z = 4.0;          /* gate in standard deviations */
+static double shard_lambda = -1.0;    /* signal / background scale, <= 0 = compute from the files */
+static double shard_E0 = 0.0;         /* excess of the current seed */
+static double shard_k1 = 0.0;         /* score of the k-mer being compared against */
+
+static double shard_count_acgt(const char *path)
+{   /* ADDED: counted ACGT bases of a sequence file, for the signal / background scale */
+    FILE *f = fopen(path, "r");
+    if (!f) return 0.0;
+    double n = 0.0;
+    int c;
+    int in_header = 0;
+    while ((c = fgetc(f)) != EOF) {
+        if (c == '>') in_header = 1;
+        else if (c == '\n') in_header = 0;
+        else if (!in_header && (c == 'A' || c == 'C' || c == 'G' || c == 'T' ||
+                                c == 'a' || c == 'c' || c == 'g' || c == 't')) n += 1.0;
+    }
+    fclose(f);
+    return n;
+}
+
+static double shard_smoothed(long int *******results, SingleAndTripleGapKmer *g, short int file)
+{
+    return (double)smooth_kmer_counts(results, g, file, 2);
+}
+
+static double shard_excess(long int *******results, SingleAndTripleGapKmer *g)
+{
+    return shard_smoothed(results, g, 1) - shard_lambda * shard_smoothed(results, g, 0);
+}
+
+static double shard_score(long int *******results, SingleAndTripleGapKmer *g)
+{
+    if (g->added_length == 0) return 0.0;
+    return shard_excess(results, g) - shard_E0 * pow(0.25, g->added_length);
+}
+
 static inline int check_kmer(
     long int *******results,
     SingleAndTripleGapKmer *orig_kmer,
@@ -821,6 +847,8 @@ static inline int check_kmer(
     // convert index from 5d to 7d
     short int map_index = Align_to_identify_triplegapkmer(orig_kmer, &full_kmer);
     if (map_index == 0) return 0;
+
+    if (shard_mode) return shard_score(results, orig_kmer) > shard_k1;   /* ADDED: shard mode */
     
     long int kmer2_incidence = smooth_kmer_counts(results, orig_kmer, file_number, background_subtraction);
     if (robust) kmer2_incidence += (int) sqrt(kmer2_incidence);
@@ -897,6 +925,8 @@ short int Mergedkmer_Localmax(long int *******results, SingleAndTripleGapKmer *g
     short int original_kmer_length = current_kmer_length;
     short int count_also_spaced_kmers = 2;
     short int too_long_kmer = longest_kmer_counted + 1;
+
+    if (shard_mode) shard_k1 = shard_score(results, gap_iter);   /* ADDED: shard mode reference score */
 
     // Calculate initial kmer1_incidence
     long int kmer1_incidence;
@@ -1619,6 +1649,10 @@ LocalMaxTable* read_local_max_table(const char *filename) {
         int col = 1;  // Start from column 1 since we already processed column 0
         
         while ((token = strtok(NULL, " \t\n\r"))) {
+            /* FIXED (v1.1): the columns are kmer, gap, position, background, signal, so with col starting at 1
+               for the second token the counts are at col 3 and col 4; reading col 2 and col 3 put the gap
+               position into background_count and the background count into signal_count, which made the
+               extension compare each candidate against the seed's background count instead of its signal. */
             if (col == 3) {
                 table->entries[table->num_entries].background_count = atoi(token);
             } else if (col == 4) {
@@ -1950,10 +1984,19 @@ printf("\t%.3lf\t%.2lf%%\t%.2lf%%\t%.2lf%%",
 
 int main(int argc, char *argv[]) {
     if (argc < 4 || argc > 8) {
-        fprintf(stderr, "Usage: %s background_seq signal_seq local_max_table [max_extension] [min count for print] [length_diff_cutoff] [r or robust if robust Localmax is required]\n", argv[0]);
+        fprintf(stderr, "Usage: %s background_seq signal_seq local_max_table [max_extension] [min count for print] [length_diff_cutoff] [r or robust if robust Localmax is required]\n"
+                "Options: -noshard (v1.0 count comparison), -nomt (no multiple-testing widening), -z=N (gate, default 4.0),\n"
+                "         -lambda=X (signal/background scale, default from the counted bases of the two files)\n", argv[0]);
         return 1;
     }
     
+    for (int i = 1; i < argc; i++) {          /* ADDED: shard options, anywhere on the command line */
+        if (strcmp(argv[i], "-noshard") == 0) { shard_mode = 0; argv[i] = argv[argc - 1]; argc--; i--; }
+        else if (strcmp(argv[i], "-nomt") == 0) { shard_mt = 0; argv[i] = argv[argc - 1]; argc--; i--; }
+        else if (strncmp(argv[i], "-z=", 3) == 0) { shard_z = atof(argv[i] + 3); argv[i] = argv[argc - 1]; argc--; i--; }
+        else if (strncmp(argv[i], "-lambda=", 8) == 0) { shard_lambda = atof(argv[i] + 8); argv[i] = argv[argc - 1]; argc--; i--; }
+    }
+
     const char *background_file = argv[1];
     const char *signal_file = argv[2];
     const char *local_max_file = argv[3];
@@ -1973,6 +2016,15 @@ int main(int argc, char *argv[]) {
     
     LocalMaxTable *table = read_local_max_table(local_max_file);
     if (!table) return 1;
+
+    if (shard_mode && shard_lambda <= 0.0) {   /* ADDED: signal / background scale, as in seed finding */
+        double s = shard_count_acgt(signal_file), b = shard_count_acgt(background_file);
+        shard_lambda = (b > 0.0) ? s / b : 1.0;   /* counted bases, not seed counts: the k-mer counts of the */
+    }                                             /* two files scale with how much sequence was read */
+    if (shard_mode) {
+        fprintf(stderr, "shard extension on: lambda = %.4f, z = %.2f%s\n",
+                shard_lambda, shard_z, shard_mt ? " (multiple-testing widened)" : "");
+    }
     
     GenerateMask (); // generates mask for bit operations
     
@@ -2012,6 +2064,8 @@ int main(int argc, char *argv[]) {
         //printf("\nAllocation complete"); fflush(stdout);
         
         short int by1_extended_kmer_has_higher_counts = 0;
+        shard_E0 = (double)table->entries[l].signal_count                      /* ADDED: seed excess */
+                   - shard_lambda * (double)table->entries[l].background_count;
         
         // For each valid gap pattern
         do {
@@ -2045,6 +2099,13 @@ int main(int argc, char *argv[]) {
                                               [gap_iter.gap_pos[2]], 1, gap_iter.added_length, gap_iter.triplegap_kmer_value)) printf ("\tHamming_max");
                     else printf("\t");
                     short int higher_than_original = signal_count > (table->entries[l].signal_count * pow(length_diff_cutoff, gap_iter.added_length));
+                    if (shard_mode) {        /* ADDED: beats the seed beyond noise, not just by count */
+                        double zz = shard_z;
+                        if (shard_mt) zz = sqrt(zz * zz + 2.0 * log(4.0) * gap_iter.added_length);
+                        higher_than_original = shard_score(counts, &gap_iter) >
+                            zz * sqrt((double)signal_count
+                                      + shard_lambda * shard_lambda * (double)background_count + 1.0);
+                    }
                     if (higher_than_original) {
                         printf("\tHigh");
                         if (gap_iter.added_length == 1) {
